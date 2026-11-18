@@ -1,0 +1,25 @@
+---
+security:
+  - |
+    [`bug 2167923 <https://launchpad.net/bugs/2167923>`_]
+    The ``auth_token`` middleware no longer converts the path of an
+    application credential access rule into a regular expression.
+    Access rules are set by application credential owners, so an
+    authenticated user could craft a path pattern (regular expression
+    metacharacters or many adjacent wildcards) that made the middleware
+    consume excessive CPU time while checking a request. Paths are now
+    matched in time proportional to the product of the pattern and
+    request path lengths, and the total amount of work spent on one
+    request is bounded. A request for which the access rules cannot be
+    evaluated within that bound is denied.
+upgrade:
+  - |
+    In application credential access rule paths only the documented
+    wildcards ``*``, ``**`` and ``{tag}`` are special. Every other
+    character, including regular expression metacharacters such as
+    ``.``, ``+``, ``|`` or ``(``, is now matched literally. Access rules
+    that relied on those characters acting as a regular expression no
+    longer match the requests they used to, and those requests are denied
+    until the rules are replaced with the documented wildcards. A warning
+    is logged for access rule paths containing ``+ ? | ( ) [ ]``, ``\``,
+    ``.*`` or ``.+``, and for unmatched ``{`` or ``}``, which are ignored.
