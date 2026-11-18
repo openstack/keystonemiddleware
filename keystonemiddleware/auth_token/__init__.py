@@ -218,6 +218,7 @@ object is stored.
 """
 
 import copy
+import functools
 import re
 import ssl
 
@@ -277,24 +278,180 @@ def list_opts():
     return [(g, copy.deepcopy(o)) for g, o in AUTH_TOKEN_OPTS]
 
 
-def _path_matches(request_path, path_pattern):
-    # The fnmatch module doesn't provide the ability to match * versus **,
-    # so convert to regex.
-    token_regex = (r'(?P<tag>{[^}]*})|'  # {tag} # nosec
-                   r'(?P<wild>\*(?=$|[^\*]))|'  # *
-                   r'(?P<rec_wild>\*\*)|'  # **
-                   r'(?P<literal>[^{}\*])')  # anything else
-    path_regex = ''
-    for match in re.finditer(token_regex, path_pattern):
-        token = match.groupdict()
-        if token['tag'] or token['wild']:
-            path_regex += r'[^\/]+'
-        if token['rec_wild']:
-            path_regex += '.*'
-        if token['literal']:
-            path_regex += token['literal']
-    path_regex = r'^%s$' % path_regex
-    return re.match(path_regex, request_path)
+_PATH_TOKEN_RE = re.compile(
+    r"(?P<tag>{[^}]*})|"  # {tag} # noqa: S105
+    r"(?P<wild>\*(?=$|[^\*]))|"  # *
+    r"(?P<rec_wild>\*\*)|"  # **
+    r"(?P<literal>[^{}\*])"  # anything else
+)
+
+
+# Maximum amount of work (NFA state transitions) spent matching one request
+# against all of the access rules of its token. No legitimate request needs
+# anything close to this; when it runs out the request is denied.
+_MATCH_BUDGET = 1000000
+
+# Characters that used to act as regular expression operators in access rule
+# paths and are now matched literally.
+_FORMER_REGEX_CHARS = frozenset("+?|()[]\\")
+# Likely regular expression wildcards that are now a literal '.' followed by
+# a wildcard. A lone '.' is not warned about, it is common in paths.
+_FORMER_REGEX_SEQUENCES = (".*", ".+")
+
+
+# Patterns already warned about. Bounded, so that rule paths cannot grow it
+# (or flood the log) when more patterns are seen than the compile cache holds.
+_WARNED_PATTERNS = set()
+_MAX_WARNED_PATTERNS = 1024
+
+
+def _warn_pattern(path_pattern, message):
+    key = (path_pattern, message)
+    if key in _WARNED_PATTERNS:
+        return
+    if len(_WARNED_PATTERNS) < _MAX_WARNED_PATTERNS:
+        _WARNED_PATTERNS.add(key)
+        _LOG.warning(message, path_pattern)
+    else:
+        _LOG.debug(message, path_pattern)
+
+
+class _MatchBudget:
+    """Work allowance shared by all access rule matches of one request."""
+
+    def __init__(self, steps=None):
+        self.remaining = _MATCH_BUDGET if steps is None else steps
+
+    @property
+    def exhausted(self):
+        return self.remaining <= 0
+
+
+@functools.lru_cache(maxsize=1024)
+def _compile_path_pattern(path_pattern):
+    """Tokenize an access_rules path pattern.
+
+    NFA states: ``i >= 0`` means "about to match tokens[i]" (``len(tokens)``
+    means all tokens consumed); ``-(i + 1)`` means "inside tokens[i], a seg
+    that has already consumed at least one character".
+
+    :returns: (tokens, minimum matching path length, epsilon closures),
+        where the closures map every state to the frozenset of states
+        reachable from it without consuming a character
+    """
+    tokens = []
+    position = 0
+    stray_braces = False
+    for match in _PATH_TOKEN_RE.finditer(path_pattern):
+        if match.start() != position:
+            stray_braces = True
+        position = match.end()
+        if match.group("tag") or match.group("wild"):
+            tokens.append(("seg", None))
+        elif match.group("rec_wild"):
+            # Adjacent '**' are equivalent to one; keeping them would make
+            # the epsilon closures (and the work per character) grow.
+            if not tokens or tokens[-1][0] != "rec":
+                tokens.append(("rec", None))
+        elif match.group("literal"):
+            tokens.append(("lit", match.group("literal")))
+    if position != len(path_pattern):
+        stray_braces = True
+    if stray_braces:
+        _warn_pattern(
+            path_pattern,
+            "Access rule path %r contains an unmatched '{' or '}' which "
+            "is ignored",
+        )
+    if _FORMER_REGEX_CHARS.intersection(path_pattern) or any(
+        seq in path_pattern for seq in _FORMER_REGEX_SEQUENCES
+    ):
+        _warn_pattern(
+            path_pattern,
+            "Access rule path %r contains characters that are matched "
+            "literally (only *, ** and {tag} are wildcards)",
+        )
+    min_length = sum(1 for kind, _value in tokens if kind != "rec")
+    count = len(tokens)
+    closures = {}
+    for start in [*range(count + 1), *(-(i + 1) for i in range(count))]:
+        reached = set()
+        todo = [start]
+        while todo:
+            state = todo.pop()
+            if state in reached:
+                continue
+            reached.add(state)
+            if state < 0:
+                todo.append(-state)  # seg i may end: move to i + 1
+            elif state < count and tokens[state][0] == "rec":
+                todo.append(state + 1)  # ** may match nothing
+        closures[start] = frozenset(reached)
+    return tuple(tokens), min_length, closures
+
+
+def _path_matches(request_path, path_pattern, budget=None):
+    """Check whether a request path matches an access_rules path pattern.
+
+    Pattern syntax: ``*`` and ``{tag}`` match one or more characters within a
+    single path segment (anything but '/'), ``**`` matches anything including
+    '/' (or nothing); every other character is a literal.
+
+    This is deliberately not translated to a regular expression: with
+    backtracking regex engines, patterns with several wildcards can take
+    polynomial or exponential time to fail (bug 2167923). Instead the
+    pattern is run as an NFA over the request path, which is
+    O(len(pattern) * len(path)) regardless of the pattern.
+
+    ``budget`` (a _MatchBudget) bounds the total work done for one request
+    across several calls. Once it is used up nothing matches any more, so
+    a request that cannot be evaluated cheaply fails closed.
+
+    :returns: True if the path matches, False otherwise
+    """
+    if budget is None:
+        budget = _MatchBudget()
+    if budget.exhausted:
+        return False
+    tokens, min_length, closures = _compile_path_pattern(path_pattern)
+    count = len(tokens)
+
+    # Cheap rejections before running the NFA.
+    if len(request_path) < min_length:
+        return False
+    if count and tokens[-1][0] == "lit" and request_path[-1:] != tokens[-1][1]:
+        return False
+
+    states = closures[0]
+    for char in request_path:
+        budget.remaining -= 1 + len(states)
+        if budget.exhausted:
+            return False
+        step = set()
+        for state in states:
+            if state < 0:
+                if char != "/":
+                    step.add(state)
+                continue
+            if state == count:
+                continue
+            kind, value = tokens[state]
+            if kind == "lit":
+                if char == value:
+                    step.add(state + 1)
+            elif kind == "seg":
+                if char != "/":
+                    step.add(-(state + 1))
+            elif char != "\n":
+                # '**' did not match newlines when it was a regex '.*'
+                step.add(state)
+        if not step:
+            return False
+        states = set()
+        for state in step:
+            states |= closures[state]
+            budget.remaining -= len(closures[state])
+    return count in states
 
 
 class _BIND_MODE(object):
@@ -582,14 +739,21 @@ class BaseAuthProtocol(object):
             # service token indicates this is a chain of requests and
             # hence this request was not user-facing (LP#2162748).
             return
+        budget = _MatchBudget()
         for access_rule in access_rules:
             method = access_rule['method']
             path = access_rule['path']
             service = access_rule['service']
             if request.method == method and \
                     service == my_service_type and \
-                    _path_matches(request.path, path):
+                    _path_matches(request.path, path, budget):
                 return
+            if budget.exhausted:
+                _LOG.warning(
+                    "Access rules took too much effort to evaluate, "
+                    "denying the request"
+                )
+                break
         raise ksm_exceptions.InvalidToken(_('Token authorization failed'))
 
 

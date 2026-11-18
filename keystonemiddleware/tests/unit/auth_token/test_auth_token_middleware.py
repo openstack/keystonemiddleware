@@ -1342,6 +1342,17 @@ class v3AuthTokenMiddlewareTest(BaseAuthTokenMiddlewareTest,
         self.assertEqual(token_data.application_credential_access_rules,
                          token_auth.user.application_credential_access_rules)
 
+    def test_app_cred_access_rules_match_budget_exhausted(self):
+        self.set_middleware(conf={"service_type": "compute"})
+        token = self.examples.v3_APP_CRED_ACCESS_RULES
+        with mock.patch.object(auth_token, "_MATCH_BUDGET", 1):
+            self.call_middleware(
+                headers={"X-Auth-Token": token},
+                expected_status=401,
+                method="GET",
+                path="/v2.1/servers",
+            )
+
     def test_app_cred_access_rules_service_request(self):
         self.set_middleware(conf={'service_type': 'image'})
         token = self.examples.v3_APP_CRED_ACCESS_RULES
