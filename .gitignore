@@ -28,6 +28,7 @@ nosetests.xml
 .testrepository
 cover
 .stestr/
+.venv
 
 # Translations
 *.mo
